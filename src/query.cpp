@@ -22,70 +22,144 @@
 #include "path_utils.hpp"
 
 namespace {
+bool in_bounds(const uint8_t* addr, const uint8_t* end, uint64_t len) {
+  return addr != nullptr && end != nullptr && addr <= end &&
+         len <= static_cast<uint64_t>(end - addr);
+}
+
 template <typename T>
-T read_val(const uint8_t*& addr) {
-  T val;
-  std::memcpy(&val, addr, sizeof(T));
+bool try_read_val(const uint8_t*& addr, const uint8_t* end, T& out) {
+  if (!in_bounds(addr, end, sizeof(T))) {
+    return false;
+  }
+  std::memcpy(&out, addr, sizeof(T));
   addr += sizeof(T);
-  return val;
+  return true;
 }
 
-std::string_view read_str(const uint8_t*& addr, uint32_t len) {
-  std::string_view result(reinterpret_cast<const char*>(addr), len);
+bool try_read_str(const uint8_t*& addr, const uint8_t* end, uint32_t len, std::string_view& out) {
+  if (!in_bounds(addr, end, len)) {
+    return false;
+  }
+  out = std::string_view(reinterpret_cast<const char*>(addr), len);
   addr += len;
-  return result;
-}
-
-std::vector<int> read_ints(const uint8_t*& addr) {
-  std::vector<int> result(read_val<uint16_t>(addr));
-  for (int& value : result) {
-    value = read_val<int32_t>(addr);
-  }
-  return result;
-}
-
-bool read_frequency(uint8_t type, const uint8_t* addr, ParsedFrequency& out) {
-  if (type == 1) {
-    auto size = read_val<uint32_t>(addr);
-    return yomitan_parser::parse_frequency(read_str(addr, size), out);
-  }
-  auto reading_len = read_val<uint16_t>(addr);
-  out.reading = read_str(addr, reading_len);
-  out.value = read_val<int32_t>(addr);
-  auto display_len = read_val<uint16_t>(addr);
-  out.display_value = read_str(addr, display_len);
   return true;
 }
 
-bool read_pitch(uint8_t type, const uint8_t* addr, ParsedPitch& out) {
-  if (type == 1) {
-    auto size = read_val<uint32_t>(addr);
-    return yomitan_parser::parse_pitch(read_str(addr, size), out);
+bool try_read_ints(const uint8_t*& addr, const uint8_t* end, std::vector<int>& out) {
+  uint16_t count = 0;
+  if (!try_read_val(addr, end, count)) {
+    return false;
   }
-  auto reading_len = read_val<uint16_t>(addr);
-  out.reading = read_str(addr, reading_len);
-  out.pitches.resize(read_val<uint16_t>(addr));
+  if (!in_bounds(addr, end, static_cast<uint64_t>(count) * sizeof(int32_t))) {
+    return false;
+  }
+  out.resize(count);
+  for (int& value : out) {
+    int32_t v = 0;
+    std::memcpy(&v, addr, sizeof(int32_t));
+    addr += sizeof(int32_t);
+    value = v;
+  }
+  return true;
+}
+
+bool read_frequency(uint8_t type, const uint8_t* addr, const uint8_t* end, ParsedFrequency& out) {
+  if (type == 1) {
+    uint32_t size = 0;
+    std::string_view json;
+    if (!try_read_val(addr, end, size) || !try_read_str(addr, end, size, json)) {
+      return false;
+    }
+    return yomitan_parser::parse_frequency(json, out);
+  }
+  uint16_t reading_len = 0;
+  std::string_view reading;
+  int32_t value = 0;
+  uint16_t display_len = 0;
+  std::string_view display_value;
+  if (!try_read_val(addr, end, reading_len) ||
+      !try_read_str(addr, end, reading_len, reading) ||
+      !try_read_val(addr, end, value) ||
+      !try_read_val(addr, end, display_len) ||
+      !try_read_str(addr, end, display_len, display_value)) {
+    return false;
+  }
+  out.reading = reading;
+  out.value = value;
+  out.display_value = display_value;
+  return true;
+}
+
+bool read_pitch(uint8_t type, const uint8_t* addr, const uint8_t* end, ParsedPitch& out) {
+  if (type == 1) {
+    uint32_t size = 0;
+    std::string_view json;
+    if (!try_read_val(addr, end, size) || !try_read_str(addr, end, size, json)) {
+      return false;
+    }
+    return yomitan_parser::parse_pitch(json, out);
+  }
+  uint16_t reading_len = 0;
+  std::string_view reading;
+  uint16_t pitch_count = 0;
+  if (!try_read_val(addr, end, reading_len) ||
+      !try_read_str(addr, end, reading_len, reading) ||
+      !try_read_val(addr, end, pitch_count)) {
+    return false;
+  }
+  // Each pitch accent requires at least int32_t + uint16_t + uint16_t + uint16_t = 10 bytes.
+  if (!in_bounds(addr, end, static_cast<uint64_t>(pitch_count) * 10)) {
+    return false;
+  }
+  out.reading = reading;
+  out.pitches.resize(pitch_count);
   for (auto& accent : out.pitches) {
-    accent.position = read_val<int32_t>(addr);
-    auto pattern_len = read_val<uint16_t>(addr);
-    accent.pattern = read_str(addr, pattern_len);
-    accent.nasal = read_ints(addr);
-    accent.devoice = read_ints(addr);
+    int32_t position = 0;
+    uint16_t pattern_len = 0;
+    std::string_view pattern;
+    if (!try_read_val(addr, end, position) ||
+        !try_read_val(addr, end, pattern_len) ||
+        !try_read_str(addr, end, pattern_len, pattern) ||
+        !try_read_ints(addr, end, accent.nasal) ||
+        !try_read_ints(addr, end, accent.devoice)) {
+      return false;
+    }
+    accent.position = position;
+    accent.pattern = pattern;
   }
   return true;
 }
 
-bool read_ipa(uint8_t type, const uint8_t* addr, ParsedPitch& out) {
+bool read_ipa(uint8_t type, const uint8_t* addr, const uint8_t* end, ParsedPitch& out) {
   if (type == 1) {
-    auto size = read_val<uint32_t>(addr);
-    return yomitan_parser::parse_ipa(read_str(addr, size), out);
+    uint32_t size = 0;
+    std::string_view json;
+    if (!try_read_val(addr, end, size) || !try_read_str(addr, end, size, json)) {
+      return false;
+    }
+    return yomitan_parser::parse_ipa(json, out);
   }
-  auto reading_len = read_val<uint16_t>(addr);
-  out.reading = read_str(addr, reading_len);
-  out.transcriptions.resize(read_val<uint16_t>(addr));
+  uint16_t reading_len = 0;
+  std::string_view reading;
+  uint16_t trans_count = 0;
+  if (!try_read_val(addr, end, reading_len) ||
+      !try_read_str(addr, end, reading_len, reading) ||
+      !try_read_val(addr, end, trans_count)) {
+    return false;
+  }
+  if (!in_bounds(addr, end, static_cast<uint64_t>(trans_count) * sizeof(uint16_t))) {
+    return false;
+  }
+  out.reading = reading;
+  out.transcriptions.resize(trans_count);
   for (auto& transcription : out.transcriptions) {
-    auto len = read_val<uint16_t>(addr);
-    transcription = read_str(addr, len);
+    uint16_t len = 0;
+    std::string_view sv;
+    if (!try_read_val(addr, end, len) || !try_read_str(addr, end, len, sv)) {
+      return false;
+    }
+    transcription = sv;
   }
   return true;
 }
@@ -267,67 +341,132 @@ std::vector<TermResult> DictionaryQuery::query(const std::string& expression) co
 std::vector<TermResult> DictionaryQuery::query_raw(const std::string& expression) const {
   std::map<std::pair<std::string_view, std::string_view>, TermResult> term_map;
   for (const auto& [path, name, styles, data] : term_dicts_) {
-    auto location = data->table(expression);
-    if (!location) {
+    if (!data || !data->blobs.data || data->blobs.size == 0) {
       continue;
     }
-    const uint8_t* index_addr = data->blobs.data + location->offset;
+    auto location = data->table(expression);
+    if (!location || location->offset >= data->blobs.size) {
+      continue;
+    }
+    const uint8_t* const blobs_begin = data->blobs.data;
+    const uint8_t* const blobs_end = blobs_begin + data->blobs.size;
+    const uint8_t* index_addr = blobs_begin + static_cast<size_t>(location->offset);
 
-    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+    uint32_t count = 1;
+    if (!location->single && !try_read_val(index_addr, blobs_end, count)) {
+      continue;
+    }
     for (uint32_t i = 0; i < count; i++) {
-      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+      const uint8_t* blob_addr = nullptr;
+      if (location->single) {
+        blob_addr = index_addr;
+      } else {
+        uint64_t blob_offset = 0;
+        if (!try_read_val(index_addr, blobs_end, blob_offset)) {
+          break;
+        }
+        if (blob_offset >= data->blobs.size) {
+          continue;
+        }
+        blob_addr = blobs_begin + static_cast<size_t>(blob_offset);
+      }
 
       // first byte encodes term (0), meta (1 or 3) or kanji (2) entry
-      auto type = read_val<uint8_t>(blob_addr);
-      if (type != 0) {
+      uint8_t type = 0;
+      if (!try_read_val(blob_addr, blobs_end, type) || type != 0) {
         continue;
       }
 
-      auto expr_len = read_val<uint16_t>(blob_addr);
-      std::string_view expr = read_str(blob_addr, expr_len);
-
-      auto reading_len = read_val<uint16_t>(blob_addr);
-      std::string_view reading = read_str(blob_addr, reading_len);
+      uint16_t expr_len = 0;
+      std::string_view expr;
+      uint16_t reading_len = 0;
+      std::string_view reading;
+      if (!try_read_val(blob_addr, blobs_end, expr_len) ||
+          !try_read_str(blob_addr, blobs_end, expr_len, expr) ||
+          !try_read_val(blob_addr, blobs_end, reading_len) ||
+          !try_read_str(blob_addr, blobs_end, reading_len, reading)) {
+        continue;
+      }
 
       if (expr != expression && reading != expression) {
         continue;
       }
 
-      auto glossary_offset = read_val<uint64_t>(blob_addr);
-      auto glossary_size = read_val<uint32_t>(blob_addr);
+      uint64_t glossary_offset = 0;
+      uint32_t glossary_size = 0;
+      if (!try_read_val(blob_addr, blobs_end, glossary_offset) ||
+          !try_read_val(blob_addr, blobs_end, glossary_size)) {
+        continue;
+      }
+      if (glossary_offset > data->blobs.size ||
+          static_cast<uint64_t>(glossary_size) > static_cast<uint64_t>(data->blobs.size) - glossary_offset) {
+        continue;
+      }
 
-      auto def_tags_size = read_val<uint8_t>(blob_addr);
-      std::string_view definition_tags = read_str(blob_addr, def_tags_size);
+      uint8_t def_tags_size = 0;
+      std::string_view definition_tags;
+      uint8_t rules_size = 0;
+      std::string_view rules;
+      uint8_t term_tag_size = 0;
+      std::string_view term_tags;
+      if (!try_read_val(blob_addr, blobs_end, def_tags_size) ||
+          !try_read_str(blob_addr, blobs_end, def_tags_size, definition_tags) ||
+          !try_read_val(blob_addr, blobs_end, rules_size) ||
+          !try_read_str(blob_addr, blobs_end, rules_size, rules) ||
+          !try_read_val(blob_addr, blobs_end, term_tag_size) ||
+          !try_read_str(blob_addr, blobs_end, term_tag_size, term_tags)) {
+        continue;
+      }
 
-      auto rules_size = read_val<uint8_t>(blob_addr);
-      std::string_view rules = read_str(blob_addr, rules_size);
-
-      auto term_tag_size = read_val<uint8_t>(blob_addr);
-      std::string_view term_tags = read_str(blob_addr, term_tag_size);
-
+      bool blob_ok = true;
       if (data->version >= 2) {
-        auto redirect_count = read_val<uint32_t>(blob_addr);
+        uint32_t redirect_count = 0;
+        if (!try_read_val(blob_addr, blobs_end, redirect_count) ||
+            !in_bounds(blob_addr, blobs_end, static_cast<uint64_t>(redirect_count) * sizeof(uint32_t) * 2)) {
+          continue;
+        }
         for (uint32_t r = 0; r < redirect_count; r++) {
-          auto form_of_len = read_val<uint32_t>(blob_addr);
-          read_str(blob_addr, form_of_len);
-          auto rule_count = read_val<uint32_t>(blob_addr);
+          uint32_t form_of_len = 0;
+          std::string_view skipped;
+          uint32_t rule_count = 0;
+          if (!try_read_val(blob_addr, blobs_end, form_of_len) ||
+              !try_read_str(blob_addr, blobs_end, form_of_len, skipped) ||
+              !try_read_val(blob_addr, blobs_end, rule_count) ||
+              !in_bounds(blob_addr, blobs_end, static_cast<uint64_t>(rule_count) * sizeof(uint32_t))) {
+            blob_ok = false;
+            break;
+          }
           for (uint32_t j = 0; j < rule_count; j++) {
-            auto rule_len = read_val<uint32_t>(blob_addr);
-            read_str(blob_addr, rule_len);
+            uint32_t rule_len = 0;
+            if (!try_read_val(blob_addr, blobs_end, rule_len) ||
+                !try_read_str(blob_addr, blobs_end, rule_len, skipped)) {
+              blob_ok = false;
+              break;
+            }
+          }
+          if (!blob_ok) {
+            break;
           }
         }
+      }
+      if (!blob_ok) {
+        continue;
       }
 
       int score = 0;
       if (data->version >= 3) {
-        score = read_val<int32_t>(blob_addr);
+        int32_t raw_score = 0;
+        if (!try_read_val(blob_addr, blobs_end, raw_score)) {
+          continue;
+        }
+        score = raw_score;
       }
 
       GlossaryEntry entry;
       entry.dict_name = name;
       entry.definition_tags = definition_tags;
       entry.term_tags = term_tags;
-      entry.compressed_data = data->blobs.data + glossary_offset;
+      entry.compressed_data = blobs_begin + static_cast<size_t>(glossary_offset);
       entry.compressed_size = glossary_size;
       entry.zstd_dict = data->zstd_dict;
 
@@ -358,36 +497,61 @@ std::vector<TermResult> DictionaryQuery::query_raw(const std::string& expression
 void DictionaryQuery::query_freq(std::vector<TermResult>& terms) const {
   for (auto& term : terms) {
     for (const auto& [path, name, styles, data] : freq_dicts_) {
-      auto location = data->table(term.expression);
-      if (!location) {
+      if (!data || !data->blobs.data || data->blobs.size == 0) {
         continue;
       }
-      const uint8_t* index_addr = data->blobs.data + location->offset;
-      uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+      auto location = data->table(term.expression);
+      if (!location || location->offset >= data->blobs.size) {
+        continue;
+      }
+      const uint8_t* const blobs_begin = data->blobs.data;
+      const uint8_t* const blobs_end = blobs_begin + data->blobs.size;
+      const uint8_t* index_addr = blobs_begin + static_cast<size_t>(location->offset);
+
+      uint32_t count = 1;
+      if (!location->single && !try_read_val(index_addr, blobs_end, count)) {
+        continue;
+      }
 
       std::vector<Frequency> frequencies;
       for (uint32_t i = 0; i < count; i++) {
-        const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+        const uint8_t* blob_addr = nullptr;
+        if (location->single) {
+          blob_addr = index_addr;
+        } else {
+          uint64_t blob_offset = 0;
+          if (!try_read_val(index_addr, blobs_end, blob_offset)) {
+            break;
+          }
+          if (blob_offset >= data->blobs.size) {
+            continue;
+          }
+          blob_addr = blobs_begin + static_cast<size_t>(blob_offset);
+        }
 
-        auto type = read_val<uint8_t>(blob_addr);
-        if (type != 1 && type != 3) {
+        uint8_t type = 0;
+        if (!try_read_val(blob_addr, blobs_end, type) || (type != 1 && type != 3)) {
           continue;
         }
 
-        auto expr_len = read_val<uint16_t>(blob_addr);
-        std::string_view expr = read_str(blob_addr, expr_len);
-        if (expr != term.expression) {
+        uint16_t expr_len = 0;
+        std::string_view expr;
+        if (!try_read_val(blob_addr, blobs_end, expr_len) ||
+            !try_read_str(blob_addr, blobs_end, expr_len, expr) ||
+            expr != term.expression) {
           continue;
         }
 
-        auto mode_len = read_val<uint8_t>(blob_addr);
-        std::string_view mode = read_str(blob_addr, mode_len);
-        if (mode != "freq") {
+        uint8_t mode_len = 0;
+        std::string_view mode;
+        if (!try_read_val(blob_addr, blobs_end, mode_len) ||
+            !try_read_str(blob_addr, blobs_end, mode_len, mode) ||
+            mode != "freq") {
           continue;
         }
 
         ParsedFrequency parsed;
-        if (read_frequency(type, blob_addr, parsed)) {
+        if (read_frequency(type, blob_addr, blobs_end, parsed)) {
           if (!parsed.reading.empty() && parsed.reading != term.reading) {
             continue;
           }
@@ -409,34 +573,61 @@ void DictionaryQuery::query_pitch(std::vector<TermResult>& terms) const {
 
 void DictionaryQuery::query_pitch(TermResult& term) const {
   for (const auto& [path, name, styles, data] : pitch_dicts_) {
-    auto location = data->table(term.expression);
-    if (!location) {
+    if (!data || !data->blobs.data || data->blobs.size == 0) {
       continue;
     }
-    const uint8_t* index_addr = data->blobs.data + location->offset;
-    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+    auto location = data->table(term.expression);
+    if (!location || location->offset >= data->blobs.size) {
+      continue;
+    }
+    const uint8_t* const blobs_begin = data->blobs.data;
+    const uint8_t* const blobs_end = blobs_begin + data->blobs.size;
+    const uint8_t* index_addr = blobs_begin + static_cast<size_t>(location->offset);
+
+    uint32_t count = 1;
+    if (!location->single && !try_read_val(index_addr, blobs_end, count)) {
+      continue;
+    }
 
     std::vector<Pitch> pitches;
     std::vector<std::string> transcriptions;
     for (uint32_t i = 0; i < count; i++) {
-      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+      const uint8_t* blob_addr = nullptr;
+      if (location->single) {
+        blob_addr = index_addr;
+      } else {
+        uint64_t blob_offset = 0;
+        if (!try_read_val(index_addr, blobs_end, blob_offset)) {
+          break;
+        }
+        if (blob_offset >= data->blobs.size) {
+          continue;
+        }
+        blob_addr = blobs_begin + static_cast<size_t>(blob_offset);
+      }
 
-      auto type = read_val<uint8_t>(blob_addr);
-      if (type != 1 && type != 3) {
+      uint8_t type = 0;
+      if (!try_read_val(blob_addr, blobs_end, type) || (type != 1 && type != 3)) {
         continue;
       }
 
-      auto expr_len = read_val<uint16_t>(blob_addr);
-      std::string_view expr = read_str(blob_addr, expr_len);
-      if (expr != term.expression) {
+      uint16_t expr_len = 0;
+      std::string_view expr;
+      if (!try_read_val(blob_addr, blobs_end, expr_len) ||
+          !try_read_str(blob_addr, blobs_end, expr_len, expr) ||
+          expr != term.expression) {
         continue;
       }
 
-      auto mode_len = read_val<uint8_t>(blob_addr);
-      std::string_view mode = read_str(blob_addr, mode_len);
+      uint8_t mode_len = 0;
+      std::string_view mode;
+      if (!try_read_val(blob_addr, blobs_end, mode_len) ||
+          !try_read_str(blob_addr, blobs_end, mode_len, mode)) {
+        continue;
+      }
       ParsedPitch parsed;
       if (mode == "pitch") {
-        if (read_pitch(type, blob_addr, parsed)) {
+        if (read_pitch(type, blob_addr, blobs_end, parsed)) {
           if (!parsed.reading.empty() && parsed.reading != term.reading) {
             continue;
           }
@@ -448,7 +639,7 @@ void DictionaryQuery::query_pitch(TermResult& term) const {
           }
         }
       } else if (mode == "ipa") {
-        if (read_ipa(type, blob_addr, parsed)) {
+        if (read_ipa(type, blob_addr, blobs_end, parsed)) {
           if (!parsed.reading.empty() && parsed.reading != term.reading) {
             continue;
           }
@@ -473,35 +664,64 @@ KanjiResult DictionaryQuery::query_kanji(const std::string& kanji) const {
   result.character = kanji;
 
   for (const auto& [path, name, styles, data] : kanji_dicts_) {
-    auto location = data->table(kanji);
-    if (!location) {
+    if (!data || !data->blobs.data || data->blobs.size == 0) {
       continue;
     }
-    const uint8_t* index_addr = data->blobs.data + location->offset;
-    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+    auto location = data->table(kanji);
+    if (!location || location->offset >= data->blobs.size) {
+      continue;
+    }
+    const uint8_t* const blobs_begin = data->blobs.data;
+    const uint8_t* const blobs_end = blobs_begin + data->blobs.size;
+    const uint8_t* index_addr = blobs_begin + static_cast<size_t>(location->offset);
+
+    uint32_t count = 1;
+    if (!location->single && !try_read_val(index_addr, blobs_end, count)) {
+      continue;
+    }
 
     for (uint32_t i = 0; i < count; i++) {
-      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+      const uint8_t* blob_addr = nullptr;
+      if (location->single) {
+        blob_addr = index_addr;
+      } else {
+        uint64_t blob_offset = 0;
+        if (!try_read_val(index_addr, blobs_end, blob_offset)) {
+          break;
+        }
+        if (blob_offset >= data->blobs.size) {
+          continue;
+        }
+        blob_addr = blobs_begin + static_cast<size_t>(blob_offset);
+      }
 
-      auto type = read_val<uint8_t>(blob_addr);
-      if (type != 2) {
+      uint8_t type = 0;
+      if (!try_read_val(blob_addr, blobs_end, type) || type != 2) {
         continue;
       }
 
-      auto char_len = read_val<uint8_t>(blob_addr);
-      std::string_view char_sv = read_str(blob_addr, char_len);
-      if (char_sv != kanji) {
+      uint8_t char_len = 0;
+      std::string_view char_sv;
+      if (!try_read_val(blob_addr, blobs_end, char_len) ||
+          !try_read_str(blob_addr, blobs_end, char_len, char_sv) ||
+          char_sv != kanji) {
         continue;
       }
 
-      auto onyomi_len = read_val<uint16_t>(blob_addr);
-      std::string_view onyomi = read_str(blob_addr, onyomi_len);
-
-      auto kunyomi_len = read_val<uint16_t>(blob_addr);
-      std::string_view kunyomi = read_str(blob_addr, kunyomi_len);
-
-      auto tags_len = read_val<uint16_t>(blob_addr);
-      std::string_view tags = read_str(blob_addr, tags_len);
+      uint16_t onyomi_len = 0;
+      std::string_view onyomi;
+      uint16_t kunyomi_len = 0;
+      std::string_view kunyomi;
+      uint16_t tags_len = 0;
+      std::string_view tags;
+      if (!try_read_val(blob_addr, blobs_end, onyomi_len) ||
+          !try_read_str(blob_addr, blobs_end, onyomi_len, onyomi) ||
+          !try_read_val(blob_addr, blobs_end, kunyomi_len) ||
+          !try_read_str(blob_addr, blobs_end, kunyomi_len, kunyomi) ||
+          !try_read_val(blob_addr, blobs_end, tags_len) ||
+          !try_read_str(blob_addr, blobs_end, tags_len, tags)) {
+        continue;
+      }
 
       KanjiEntry entry;
       entry.dict_name = name;
@@ -509,20 +729,47 @@ KanjiResult DictionaryQuery::query_kanji(const std::string& kanji) const {
       entry.kunyomi = kunyomi;
       entry.tags = tags;
 
-      auto def_count = read_val<uint16_t>(blob_addr);
+      uint16_t def_count = 0;
+      if (!try_read_val(blob_addr, blobs_end, def_count) ||
+          !in_bounds(blob_addr, blobs_end, static_cast<uint64_t>(def_count) * sizeof(uint16_t))) {
+        continue;
+      }
+      bool entry_ok = true;
       for (uint16_t j = 0; j < def_count; j++) {
-        auto def_len = read_val<uint16_t>(blob_addr);
-        std::string_view def = read_str(blob_addr, def_len);
+        uint16_t def_len = 0;
+        std::string_view def;
+        if (!try_read_val(blob_addr, blobs_end, def_len) ||
+            !try_read_str(blob_addr, blobs_end, def_len, def)) {
+          entry_ok = false;
+          break;
+        }
         entry.definitions.emplace_back(def);
       }
+      if (!entry_ok) {
+        continue;
+      }
 
-      auto stat_count = read_val<uint16_t>(blob_addr);
+      uint16_t stat_count = 0;
+      if (!try_read_val(blob_addr, blobs_end, stat_count) ||
+          !in_bounds(blob_addr, blobs_end, static_cast<uint64_t>(stat_count) * sizeof(uint16_t) * 2)) {
+        continue;
+      }
       for (uint16_t j = 0; j < stat_count; j++) {
-        auto key_len = read_val<uint16_t>(blob_addr);
-        std::string_view key = read_str(blob_addr, key_len);
-        auto val_len = read_val<uint16_t>(blob_addr);
-        std::string_view val = read_str(blob_addr, val_len);
+        uint16_t key_len = 0;
+        std::string_view key;
+        uint16_t val_len = 0;
+        std::string_view val;
+        if (!try_read_val(blob_addr, blobs_end, key_len) ||
+            !try_read_str(blob_addr, blobs_end, key_len, key) ||
+            !try_read_val(blob_addr, blobs_end, val_len) ||
+            !try_read_str(blob_addr, blobs_end, val_len, val)) {
+          entry_ok = false;
+          break;
+        }
         entry.stats.emplace(key, val);
+      }
+      if (!entry_ok) {
+        continue;
       }
 
       result.entries.push_back(std::move(entry));
@@ -562,6 +809,9 @@ void DictionaryQuery::materialize(TermResult& term) const {
 
 std::vector<char> DictionaryQuery::get_media_file(const std::string& dict_name, const std::string& media_path) const {
   auto view = get_media_file_view(dict_name, media_path);
+  if (!view.data || view.size == 0) {
+    return {};
+  }
   return {view.data, view.data + view.size};
 }
 
@@ -573,17 +823,26 @@ MediaFileView DictionaryQuery::get_media_file_view(const std::string& dict_name,
 
     const auto media_file = path_utils::from_utf8(path) / "media.bin";
     const intptr_t media = memory::open_rd(media_file);
-    if (media == -1 || !data->media_index) {
+    if (media == -1 || !data || !data->media_index || data->media_index.size < sizeof(uint32_t)) {
+      if (media != -1) {
+        memory::close_rd(media);
+      }
       return {};
     }
 
     const uint8_t* ptr = data->media_index.data;
-    auto count = read_val<uint32_t>(ptr);
+    const uint8_t* const idx_end = ptr + data->media_index.size;
+    uint32_t count = 0;
+    if (!try_read_val(ptr, idx_end, count)) {
+      memory::close_rd(media);
+      return {};
+    }
 
     MediaFileView result{};
     std::string header(sizeof(uint16_t) + media_path.size() + sizeof(uint32_t), '\0');
+    const size_t max_entries = (data->media_index.size - sizeof(uint32_t)) / sizeof(uint64_t);
     size_t left = 0;
-    size_t right = count;
+    size_t right = std::min<size_t>(count, max_entries);
     while (left < right) {
       const size_t mid = left + (right - left) / 2;
       uint64_t record_offset;
@@ -591,20 +850,30 @@ MediaFileView DictionaryQuery::get_media_file_view(const std::string& dict_name,
 
       memory::read_at(media, record_offset, header.data(), header.size());
       const auto* record = reinterpret_cast<const uint8_t*>(header.data());
-      auto path_size = read_val<uint16_t>(record);
-      std::string_view indexed_path = read_str(record, std::min<size_t>(path_size, header.size() - sizeof(uint16_t)));
+      const auto* const record_end = record + header.size();
+      uint16_t path_size = 0;
+      std::string_view indexed_path;
+      if (!try_read_val(record, record_end, path_size) ||
+          !try_read_str(record, record_end,
+                        static_cast<uint32_t>(std::min<size_t>(path_size, header.size() - sizeof(uint16_t))),
+                        indexed_path)) {
+        break;
+      }
       if (indexed_path < media_path) {
         left = mid + 1;
       } else if (indexed_path > media_path) {
         right = mid;
       } else {
-        auto blob_size = read_val<uint32_t>(record);
+        uint32_t blob_size = 0;
+        if (!try_read_val(record, record_end, blob_size)) {
+          break;
+        }
         std::lock_guard lock(data->media_mutex);
         auto& view = data->media_views[record_offset];
         if (!view && blob_size > 0) {
           view = memory::map_rd(media_file, record_offset + header.size(), blob_size);
         }
-        result = {.data = reinterpret_cast<const char*>(view.data), .size = blob_size};
+        result = {.data = reinterpret_cast<const char*>(view.data), .size = view.data ? blob_size : 0};
         break;
       }
     }
