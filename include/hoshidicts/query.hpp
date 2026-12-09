@@ -105,6 +105,7 @@ class DictionaryQuery {
   KanjiResult query_kanji(const std::string& kanji) const;
 
   std::vector<TermResult> query(const std::string& expression) const;
+  bool has_match(std::string_view expression, uint32_t required_conditions = 0) const;
 
   std::vector<char> get_media_file(const std::string& dict_name, const std::string& media_path) const;
   SWIFT_IMPORT_UNSAFE

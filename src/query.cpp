@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "hash/phf.hpp"
+#include "hoshidicts/deinflector.hpp"
 #include "hoshidicts/importer.hpp"
 #include "json/yomitan_parser.hpp"
 #include "memory/memory.hpp"
@@ -336,6 +337,69 @@ std::vector<TermResult> DictionaryQuery::query(const std::string& expression) co
     materialize(term);
   }
   return results;
+}
+
+bool DictionaryQuery::has_match(std::string_view expression, uint32_t required_conditions) const {
+  for (const auto& [path, name, styles, data] : term_dicts_) {
+    auto location = data->table(expression);
+    if (!location) {
+      continue;
+    }
+    const uint8_t* index_addr = data->blobs.data + location->offset;
+
+    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+    for (uint32_t i = 0; i < count; i++) {
+      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+
+      auto type = read_val<uint8_t>(blob_addr);
+      if (type != 0) {
+        continue;
+      }
+
+      auto expr_len = read_val<uint16_t>(blob_addr);
+      std::string_view expr = read_str(blob_addr, expr_len);
+
+      auto reading_len = read_val<uint16_t>(blob_addr);
+      std::string_view reading = read_str(blob_addr, reading_len);
+
+      if (expr != expression && reading != expression) {
+        continue;
+      }
+
+      if (required_conditions == 0) {
+        return true;
+      }
+
+      blob_addr += sizeof(uint64_t) + sizeof(uint32_t);  // glossary_offset + glossary_size
+      auto def_tags_size = read_val<uint8_t>(blob_addr);
+      blob_addr += def_tags_size;
+
+      auto rules_size = read_val<uint8_t>(blob_addr);
+      std::string_view rules = read_str(blob_addr, rules_size);
+      if (rules.empty()) {
+        continue;
+      }
+
+      std::vector<std::string> tokens;
+      size_t pos = 0;
+      while (pos < rules.size()) {
+        while (pos < rules.size() && (rules[pos] == ' ' || rules[pos] == '\t' || rules[pos] == '\n' || rules[pos] == '\r')) {
+          pos++;
+        }
+        size_t start = pos;
+        while (pos < rules.size() && rules[pos] != ' ' && rules[pos] != '\t' && rules[pos] != '\n' && rules[pos] != '\r') {
+          pos++;
+        }
+        if (pos > start) {
+          tokens.emplace_back(rules.substr(start, pos - start));
+        }
+      }
+      if ((Deinflector::pos_to_conditions(tokens) & required_conditions) != 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 std::vector<TermResult> DictionaryQuery::query_raw(const std::string& expression) const {
