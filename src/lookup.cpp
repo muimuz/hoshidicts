@@ -221,3 +221,35 @@ void Lookup::filter_by_pos(std::vector<TermResult>& terms, const DeinflectionRes
     return (dict_conditions & d.conditions) == 0;
   });
 }
+
+size_t Lookup::match_length(const std::string& lookup_string, size_t scan_length) const {
+  size_t text_len = utf8::distance(lookup_string.begin(), lookup_string.end());
+  size_t start = std::min(scan_length, text_len);
+  if (start == 0) {
+    return 0;
+  }
+  auto search_str_it = lookup_string.begin();
+  utf8::advance(search_str_it, start, lookup_string.end());
+
+  for (size_t i = start; i > 0; i--) {
+    std::string search_str(lookup_string.begin(), search_str_it);
+    char32_t next_char = search_str_it != lookup_string.end() ? utf8::peek_next(search_str_it, lookup_string.end()) : 0;
+    auto processor_results = text_processor::process(search_str, next_char);
+    for (const auto& variant : processor_results) {
+      auto deinflection_results = deinflector_.deinflect(variant.text);
+      for (const auto& deinflection : deinflection_results) {
+        size_t rewritten = rewritten_chars(variant.text, deinflection.text);
+        if (rewritten > variant.max_rewrite || (rewritten > 0 && rewritten < variant.min_rewrite)) {
+          continue;
+        }
+        if (query_.has_match(deinflection.text, deinflection.conditions)) {
+          return i;
+        }
+      }
+    }
+    if (i > 1) {
+      utf8::prior(search_str_it, lookup_string.begin());
+    }
+  }
+  return 0;
+}

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "hash/phf.hpp"
+#include "hoshidicts/deinflector.hpp"
 #include "hoshidicts/importer.hpp"
 #include "json/yomitan_parser.hpp"
 #include "memory/memory.hpp"
@@ -336,6 +337,95 @@ std::vector<TermResult> DictionaryQuery::query(const std::string& expression) co
     materialize(term);
   }
   return results;
+}
+
+bool DictionaryQuery::has_match(std::string_view expression, uint32_t required_conditions) const {
+  for (const auto& [path, name, styles, data] : term_dicts_) {
+    auto location = data->table(expression);
+    if (!location || !data->blobs.data || location->offset > data->blobs.size) {
+      continue;
+    }
+    const uint8_t* const blobs_end = data->blobs.data + data->blobs.size;
+    const uint8_t* index_addr = data->blobs.data + location->offset;
+
+    uint32_t count = 1;
+    if (!location->single && !try_read_val(index_addr, blobs_end, count)) {
+      continue;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+      const uint8_t* blob_addr = index_addr;
+      if (!location->single) {
+        uint64_t blob_offset = 0;
+        if (!try_read_val(index_addr, blobs_end, blob_offset) || blob_offset > data->blobs.size) {
+          break;
+        }
+        blob_addr = data->blobs.data + blob_offset;
+      }
+
+      uint8_t type = 0;
+      if (!try_read_val(blob_addr, blobs_end, type) || type != 0) {
+        continue;
+      }
+
+      uint16_t expr_len = 0;
+      std::string_view expr;
+      uint16_t reading_len = 0;
+      std::string_view reading;
+      if (!try_read_val(blob_addr, blobs_end, expr_len) ||
+          !try_read_str(blob_addr, blobs_end, expr_len, expr) ||
+          !try_read_val(blob_addr, blobs_end, reading_len) ||
+          !try_read_str(blob_addr, blobs_end, reading_len, reading)) {
+        continue;
+      }
+
+      if (expr != expression && reading != expression) {
+        continue;
+      }
+
+      if (required_conditions == 0) {
+        return true;
+      }
+
+      constexpr uint64_t kGlossaryMetaBytes = sizeof(uint64_t) + sizeof(uint32_t);
+      if (!in_bounds(blob_addr, blobs_end, kGlossaryMetaBytes)) {
+        continue;
+      }
+      blob_addr += kGlossaryMetaBytes;  // glossary_offset + glossary_size
+
+      uint8_t def_tags_size = 0;
+      if (!try_read_val(blob_addr, blobs_end, def_tags_size) || !in_bounds(blob_addr, blobs_end, def_tags_size)) {
+        continue;
+      }
+      blob_addr += def_tags_size;
+
+      uint8_t rules_size = 0;
+      std::string_view rules;
+      if (!try_read_val(blob_addr, blobs_end, rules_size) ||
+          !try_read_str(blob_addr, blobs_end, rules_size, rules) ||
+          rules.empty()) {
+        continue;
+      }
+
+      std::vector<std::string> tokens;
+      size_t pos = 0;
+      while (pos < rules.size()) {
+        while (pos < rules.size() && (rules[pos] == ' ' || rules[pos] == '\t' || rules[pos] == '\n' || rules[pos] == '\r')) {
+          pos++;
+        }
+        size_t start = pos;
+        while (pos < rules.size() && rules[pos] != ' ' && rules[pos] != '\t' && rules[pos] != '\n' && rules[pos] != '\r') {
+          pos++;
+        }
+        if (pos > start) {
+          tokens.emplace_back(rules.substr(start, pos - start));
+        }
+      }
+      if ((Deinflector::pos_to_conditions(tokens) & required_conditions) != 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 std::vector<TermResult> DictionaryQuery::query_raw(const std::string& expression) const {
